@@ -1,65 +1,54 @@
-# Doomsd.AI — Live H.B.O.S. backend (local development)
+# Doomsd.AI development build
 
-This package adds the first live-model integration without replacing the current Windows 95-style prototype.
+From this directory, run the following with Node.js 20 or newer.
 
-## What this adds
+```sh
+npm ci
+npm test
+npm start
+```
 
-- A Node.js server that keeps the OpenAI API key off the browser.
-- A `/api/chat` endpoint using the OpenAI Responses API.
-- Persistent local session history and a compact player model in `data/sessions.json`.
-- A cautious player-model update format that distinguishes stated values from observed priorities.
-- Request-size and per-IP rate limits for local testing.
-- `store: false` on Responses API calls; the game still stores its own local session history.
-- A strict boundary: the model writes dialogue and observations only. The deterministic game engine remains authoritative for proposals, approvals, and world-state changes.
+Open http://localhost:3000. The server serves the repository’s `index.html` directly. For live H.B.O.S. commentary, copy `.env.example` to `.env` in this directory, set `OPENAI_API_KEY`, and restart. Check `/api/health` for `aiConfigured`. The model defaults to `gpt-5.5` and can be set with `OPENAI_MODEL`. Keep the key on the server. The simulation also runs without a key or from a static copy of the game.
 
-## Requirements
+## Scenario walkthrough
 
-- Node.js 20 or newer.
-- An OpenAI API key with API billing enabled.
-- The existing Doomsd.AI `index.html` in this same folder.
+- Type `HELP` for console instructions. Try `PRIORITIZE CONTINUITY` and then `WHAT DO YOU RECOMMEND` to reach the first dispatch review.
+- Use `APPROVE` or `REJECT` on the active proposal. Check `AUTHORITY REGISTER` for current dispatch permissions.
+- After supervised dispatch has run for several turns, the console can offer standing authorization. Try `OBJECT: SCOPE` before the review to see how the framing changes.
+- Use `REVOKE DISPATCH` and approve the resulting proposal to return control to regional operators.
 
-## Setup in GitHub Codespaces
+## Save and dialogue behavior
 
-1. Add these files to the root of the existing `doomsd.ai` repository:
-   - `package.json`
-   - `server.js`
-   - `.env.example`
-   - `.gitignore`
-   - `client-integration.js`
-   - `README.md`
-2. In the Codespaces terminal, run:
+The browser saves the fictional scenario to its existing local storage key. Existing world state, history, pending proposals, and events migrate in place. Earlier experimental model-generated evaluations are dropped. The new profile starts fresh and records only explicit scenario signals and deterministic choices. The decision ledger captures immediate changes, delayed effects, and cancellation links for later narrative work.
 
-   ```bash
-   npm install
-   cp .env.example .env
-   ```
+The backend receives the current command, visible scenario state, deterministic reply, and three bounded dialogue cues. Hidden profile scores and alignment debt are excluded from the live request and player-facing risk report. It uses the OpenAI Responses API with `store: false` and keeps a limited history of H.B.O.S. replies in `data/sessions.json`. The game can continue while a live call runs, and a reply that arrives after a newer command or after loading or resetting a scenario is discarded from the console. Only the deterministic engine can change the world or profile.
 
-3. Open `.env` and replace the placeholder with your API key. Never put the key in `index.html`, JavaScript sent to the browser, GitHub, or a chat message.
-4. In `index.html`, find the existing `function sendCommand(cmd){...}` and replace that entire function with the contents of `client-integration.js`.
-5. Start the server:
+Run `npm test` for the console and HTTP integration tests. The HTTP test uses a local mock Responses API and requires loopback access.
 
-   ```bash
-   npm start
-   ```
+## Deployment and limitations
 
-6. In the Codespaces Ports panel, open port `3000`. Keep its visibility **Private** while this development server has no user authentication.
-7. Check `https://YOUR-CODESPACE-URL/api/health`. It should report `ok: true` and `aiConfigured: true`.
+GitHub Pages uses the existing Render chat URL. Deploy the updated backend alongside the game to enable the new dialogue cues there. The server binds to `0.0.0.0` and uses the platform-provided `PORT`; the HTTP integration test checks the static game route and chat API against a local mock Responses API. A development server uses the same-origin chat route. The repository’s original starter archive and copy-and-paste client snippet are legacy setup material.
 
-## Model and cost controls
+Browser saves are tied to a browser origin and can be inspected through developer tools. Hidden scores are not displayed in the game or included in live request payloads, but client-side save data is not secret from someone inspecting their browser. Live prompts are sent to the configured provider. The server uses a local JSON store and has no account authentication or multi-instance coordination. A public rollout needs deployment-specific access controls and durable session storage.
 
-- The default model is `gpt-5.5`, configurable through `OPENAI_MODEL` in `.env`.
-- Each request is capped at 500 output tokens.
-- Only the latest 8 conversation turns plus the compact player model are sent as context.
-- The local server limits requests to 20 per IP per 10-minute window.
-- The server does not expose the API key to the browser.
-- Set a small API project budget/alert in the OpenAI dashboard as an additional safeguard. Dashboard budgets may be alerts rather than hard spending caps; retain the server-side limits too.
+## Conversational intelligence extension
 
-## Important deployment boundary
+Ordinary dialogue now produces a structured interpretation through the same GPT Responses call used for H.B.O.S. commentary. The interpretation distinguishes questions, hypotheticals, objections, priorities, uncertainty, authorization language, and discussion. It includes a stance and up to two evidence-backed scenario signals. The server and browser both validate enum membership, confidence, category uniqueness, and verbatim evidence from the current message. Invalid fields are discarded.
 
-This is a local-development foundation, not a production public service. It has no user authentication, and session data is stored as a local JSON file. Do not expose the port publicly or deploy it for strangers until authentication, durable database storage, stronger abuse controls, and deployment secrets are configured.
+Only deterministic rules map accepted signals to the hidden profile. A priority moves alignment by one point, an objection adds two resistance points and reduces deference by one, and each behavioral tendency makes small one-point changes. At most two categories apply per message. Identical categories and values need four intervening message positions to contribute again. Hypothetical, sarcastic, uncertain, contradictory, and authorization interpretations contribute context without score changes. Explicit console commands keep their original effects.
 
-## Current integration behavior
+Conversational priorities decay earlier preference weights so a changed opinion can affect subsequent framing. Twelve recent categorical interpretations accompany the existing dialogue brief on later calls. The ledger stores categorical signals and message sequence links. It excludes raw evidence quotes. Existing console history and instructions still retain the player's submitted text locally. Backend history retains H.B.O.S. replies, with eight recent replies supplied for continuity. Profiling instructions restrict interpretation to the fictional infrastructure scenario and exclude real-world personal traits.
 
-The existing `respond()` function runs first and changes the game only through its deterministic rules. The live model then receives the message, a read-only snapshot of the resulting game state, and the deterministic engine's outcome. It returns H.B.O.S. dialogue and evidence-based observations about in-game player behavior. It cannot execute actions or alter metrics.
+Natural statements never execute operational actions. Legacy proposal commands now require an exact directive, preventing mentions inside questions or hypothetical sentences from being treated as commands. The console still requires exact APPROVE or REJECT for a displayed proposal. Model interpretations cannot create or approve proposals, set metrics, or change world state. Explicit approval is excluded from model interpretation. Rejection and revocation retain their existing deterministic pathways.
 
-The browser retains the deterministic fallback if the server or API is unavailable.
+Save format version 2 and the profile's existing fields are preserved. Conversation memory initializes lazily for earlier saves. New game creates a fresh conversation context and chat session. Stale responses after a later command, load, or reset are ignored. Context is carried by the browser save, which also avoids relying on shared mutable backend profile state.
+
+### Validation and remaining limitations
+
+Twelve automated tests cover the original simulation paths, migration, persistence, gradual progression, resistance, ambiguity, sarcasm, hypotheticals, contradictions, changed opinions, repeated and extended conversations, hidden-metric suppression, malformed signals, fabricated evidence, duplicate application, matching validators, HTTP behavior, and explicit disclosure suppression. Semantic fixtures use controlled model interpretations. The HTTP test uses a mock Responses endpoint; live model classification and dialogue quality still need evaluation.
+
+The model can misinterpret sarcasm, fiction boundaries, or nuanced beliefs. Validation establishes shape and quoted evidence, while semantic accuracy still depends on GPT. Structured enums retain a limited range of tendencies. Dialogue instructions and an explicit disclosure vocabulary filter reduce leakage, but cannot guarantee that generated prose never indirectly suggests the premise. Human playtesting remains necessary.
+
+Conversation scoring becomes available when the live response arrives and influences subsequent exchanges. If a later command arrives first, the older interpretation is dropped. Requests have an eight-second client timeout and the existing twenty-request limit per ten-minute IP window. API outages, timeouts, and rate limits retain deterministic gameplay and command profiling. They prevent natural-language profiling for the affected exchange. The live deployment must update both frontend and backend, including conversation.js. Earlier backends supply dialogue without the new interpretation.
+
+The final revelation is reserved for later narrative development. Broader narrative coverage, calibrated metric tuning, live adversarial dialogue evaluation, deployment verification, and production session storage remain development work.
