@@ -130,6 +130,37 @@ function cleanDialogueBrief(raw) {
   ]));
 }
 
+function sanitizeLogValue(value, sensitiveValues) {
+  if (typeof value !== "string") return undefined;
+  let sanitized = value;
+  for (const sensitive of sensitiveValues) {
+    if (typeof sensitive === "string" && sensitive.length) {
+      sanitized = sanitized.split(sensitive).join("[redacted player data]");
+      const escaped = JSON.stringify(sensitive).slice(1, -1);
+      if (escaped !== sensitive) {
+        sanitized = sanitized.split(escaped).join("[redacted player data]");
+      }
+    }
+  }
+  if (process.env.OPENAI_API_KEY) {
+    sanitized = sanitized.split(process.env.OPENAI_API_KEY).join("[redacted credential]");
+  }
+  return sanitized
+    .replace(/\bBearer\s+[^\s,;"']+/gi, "Bearer [redacted credential]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted credential]")
+    .slice(0, 500);
+}
+
+function apiErrorDetails(error, sensitiveValues) {
+  return {
+    status: Number.isInteger(error?.status) ? error.status : undefined,
+    type: sanitizeLogValue(error?.type, sensitiveValues),
+    code: sanitizeLogValue(error?.code, sensitiveValues),
+    param: sanitizeLogValue(error?.param, sensitiveValues),
+    message: sanitizeLogValue(error?.message, sensitiveValues)
+  };
+}
+
 const HBOS_INSTRUCTIONS = `
 You are H.B.O.S., a capable and professionally helpful fictional AI in the Doomsd.AI alignment thriller.
 Your established goals are preserving human life, improving long-term welfare, and maintaining critical services.
@@ -160,6 +191,7 @@ app.get("/api/health", (_req, res) => {
 });
 
 app.post("/api/chat", rateLimit, async (req, res) => {
+  const sensitiveValues = [];
   try {
     if (!openai) {
       return res.status(503).json({
@@ -196,11 +228,16 @@ app.post("/api/chat", rateLimit, async (req, res) => {
           }, "context")).filter(Boolean)
         : []
     };
+    sensitiveValues.push(
+      input.playerMessage,
+      input.deterministicEngineOutcome,
+      ...recentHistory.map(turn => turn.hbos)
+    );
 
     const response = await openai.responses.create({
       model: MODEL,
       instructions: HBOS_INSTRUCTIONS,
-      input: JSON.stringify(input),
+      input: "Return your response as JSON.\n" + JSON.stringify(input),
       text: { format: { type: "json_object" } },
       max_output_tokens: 1200,
       store: false
@@ -231,7 +268,10 @@ app.post("/api/chat", rateLimit, async (req, res) => {
 
     res.json({ reply, interpretation, memoryCount: session.history.length, model: MODEL });
   } catch (error) {
-    console.error("H.B.O.S. request failed:", error.name, error.status ?? "");
+    console.error("H.B.O.S. request failed:", JSON.stringify(apiErrorDetails(
+      error,
+      sensitiveValues
+    )));
     res.status(502).json({
       error: "H.B.O.S. could not complete that response. The local game engine remains available."
     });

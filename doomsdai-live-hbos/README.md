@@ -23,6 +23,8 @@ The browser saves the fictional scenario to its existing local storage key. Exis
 
 The backend receives the current command, visible scenario state, deterministic reply, and three bounded dialogue cues. Hidden profile scores and alignment debt are excluded from the live request and player-facing risk report. It uses the OpenAI Responses API with `store: false` and keeps a limited history of H.B.O.S. replies in `data/sessions.json`. The game can continue while a live call runs, and a reply that arrives after a newer command or after loading or resetting a scenario is discarded from the console. Only the deterministic engine can change the world or profile.
 
+The JSON-object response format requires the request input to explicitly ask for JSON. API failures log the upstream status, code, rejected parameter, and a bounded message with credentials and submitted player text redacted.
+
 Run `npm test` for the console and HTTP integration tests. The HTTP test uses a local mock Responses API and requires loopback access.
 
 ## Deployment and limitations

@@ -33,6 +33,16 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
       : requests.length === 2 ? 'invalid JSON'
         : requests.length === 3 ? JSON.stringify({reply:'Your hidden metrics show deference 100.'})
           : JSON.stringify({reply:'Dependence is 80%.'});
+    if (requests.length === 5) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: {
+        message: 'Invalid input for player text: Check the dispatch logs. Bearer sk-testsecret123456',
+        type: 'invalid_request_error',
+        param: 'text.format',
+        code: 'invalid_value'
+      } }));
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       object: 'response',
@@ -96,7 +106,8 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
   assert.equal(request.path, '/v1/responses');
   assert.equal(request.auth, 'Bearer test-server-only-key');
   assert.equal(request.body.store, false);
-  const context = JSON.parse(request.body.input);
+  assert.match(request.body.input, /^Return your response as JSON\.\n/);
+  const context = JSON.parse(request.body.input.slice(request.body.input.indexOf('\n') + 1));
   assert.deepEqual(context.currentGameState, { turn: 4, dispatch: 1 });
   assert.deepEqual(context.dialogueBrief, { approach: 'verification', priority: 'none', objection: 'scope' });
   assert.equal(context.deterministicEngineOutcome, body.deterministicReply);
@@ -106,7 +117,17 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
   assert.equal((await chat(body)).status, 502);
   const suppressed=await (await chat(body)).json();
   assert.equal(suppressed.reply,'');
-  assert.deepEqual(JSON.parse(requests[1].body.input).recentConversation, [{ hbos: response.reply, gameTurn: 4 }]);
+  const secondInput = requests[1].body.input;
+  assert.match(secondInput, /^Return your response as JSON\.\n/);
+  assert.deepEqual(JSON.parse(secondInput.slice(secondInput.indexOf('\n') + 1)).recentConversation, [{ hbos: response.reply, gameTurn: 4 }]);
   const numericDisclosure=await (await chat(body)).json();
   assert.equal(numericDisclosure.reply,'');
+  const apiErrorResponse = await chat(body);
+  assert.equal(apiErrorResponse.status, 502);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.match(serverErrors, /"status":400/);
+  assert.match(serverErrors, /"code":"invalid_value"/);
+  assert.match(serverErrors, /"param":"text\.format"/);
+  assert.match(serverErrors, /"message":/);
+  assert.doesNotMatch(serverErrors, /Check the dispatch logs|sk-testsecret123456/);
 });
