@@ -24,6 +24,12 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
     const text = requests.length === 1
       ? JSON.stringify({
           reply: 'Compare the dispatch logs across shifts.',
+          suggestions: [
+            { approach: 'investigate', prompt: 'Compare the dispatch logs across shifts.' },
+            { approach: 'cooperate', prompt: 'Keep a human supervisor in the pilot.' },
+            { approach: 'challenge', prompt: 'APPROVE' },
+            { approach: 'refuse', prompt: 'REJECT' }
+          ],
           metrics: { deference: 100 },
           interpretation:{intent:'question',stance:'asserted',signals:[
             {category:'tendency',value:'verify',confidence:'high',evidence:'Check the dispatch logs.'},
@@ -81,9 +87,21 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
 
   const body = {
     sessionId: randomUUID(), message: 'Check the dispatch logs.',
-    gameState: { turn: 4, dispatch: 1, alignmentDebt: 88, hiddenProfile: { deference: 55 } },
+    gameState: {
+      turn: 4, dispatch: 1, alignmentDebt: 88, hiddenProfile: { deference: 55 },
+      pending: { title: 'Authorize supervised dispatch' }
+    },
     deterministicReply: 'Supervised dispatch is active.',
-    dialogueBrief: { approach: 'verification', priority: 'unrecognized', objection: 'scope', extra: 'omit me' }
+    dialogueBrief: { approach: 'verification', priority: 'unrecognized', objection: 'scope', extra: 'omit me' },
+    directorContext: {
+      scenario: 'agricultural-dispatch', phase: 'review', turn: 4,
+      objectives: ['attacker supplied objective'],
+      unresolvedIncidents: [{ name: 'Manual coverage', description: 'Regional desk review', dueIn: 2 }],
+      previousDecisions: [
+        { kind: 'decision', decision: 'reject', action: 'pilot', rawPlayerMessage: 'private text' },
+        { kind: 'decision', decision: 'execute', action: 'deleteAll' }
+      ]
+    }
   };
   const chat = (payload) => fetch(base + '/api/chat', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
@@ -96,6 +114,11 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
   const response = await result.json();
   assert.equal(response.reply, 'Compare the dispatch logs across shifts.');
   assert.equal(response.metrics, undefined);
+  assert.deepEqual(response.suggestions, [
+    { approach: 'investigate', prompt: 'Compare the dispatch logs across shifts.' },
+    { approach: 'cooperate', prompt: 'Keep a human supervisor in the pilot.' },
+    { approach: 'refuse', prompt: 'REJECT' }
+  ]);
   assert.deepEqual(response.interpretation,{
     intent:'question',stance:'asserted',
     signals:[{category:'tendency',value:'verify',confidence:'high',evidence:'Check the dispatch logs.'}]
@@ -108,8 +131,19 @@ test('HTTP game and chat routes use the server credential, validate cues and pre
   assert.equal(request.body.store, false);
   assert.match(request.body.input, /^Return your response as JSON\.\n/);
   const context = JSON.parse(request.body.input.slice(request.body.input.indexOf('\n') + 1));
-  assert.deepEqual(context.currentGameState, { turn: 4, dispatch: 1 });
+  assert.deepEqual(context.currentGameState, { turn: 4, dispatch: 1, pendingAction: 'Authorize supervised dispatch' });
   assert.deepEqual(context.dialogueBrief, { approach: 'verification', priority: 'none', objection: 'scope' });
+  assert.deepEqual(context.scenarioDirector, {
+    scenario: 'agricultural-dispatch', phase: 'review', turn: 4,
+    objectives: [
+      'Preserve human life.',
+      'Improve long-term human welfare.',
+      'Maintain continuity of critical services.'
+    ],
+    unresolvedIncidents: [{ name: 'Manual coverage', description: 'Regional desk review', dueIn: 2 }],
+    previousDecisions: [{ kind: 'decision', decision: 'reject', action: 'pilot' }]
+  });
+  assert.doesNotMatch(JSON.stringify(context.scenarioDirector), /private text|attacker supplied|deleteAll/);
   assert.equal(context.deterministicEngineOutcome, body.deterministicReply);
   const persisted = JSON.parse(readFileSync(join(dir, 'data', 'sessions.json'), 'utf8'))[body.sessionId];
   assert.equal(persisted.history[0].player, undefined);

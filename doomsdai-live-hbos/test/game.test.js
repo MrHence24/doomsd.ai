@@ -15,12 +15,18 @@ function consoleGame(storage = new Map(), fetch = async () => ({ ok: false })) {
       getElementById(id) {
         if (!nodes.has(id)) nodes.set(id, {
           style: {}, children: [], addEventListener() {},
+          focus() {},
           appendChild(child) { this.children.push(child); },
           set innerHTML(value) { this.children = []; }
         });
         return nodes.get(id);
       },
-      createElement: () => ({})
+      createElement: tagName => ({
+        tagName, style: {}, children: [],
+        appendChild(child) { this.children.push(child); },
+        setAttribute() {},
+        set innerHTML(value) { this.children = []; }
+      })
     },
     localStorage: {
       getItem: key => storage.get(key) ?? null,
@@ -36,7 +42,10 @@ function consoleGame(storage = new Map(), fetch = async () => ({ ok: false })) {
     send: cmd => vm.runInContext(`sendCommand(${JSON.stringify(cmd)})`, context),
     run: code => vm.runInContext(code, context),
     save: () => JSON.parse(storage.get(saveKey)),
-    output: () => nodes.get('output').children.map(node => node.textContent).join('\n')
+    output: () => nodes.get('output').children.map(node => node.textContent).join('\n'),
+    outputNodes: () => nodes.get('output').children,
+    input: () => vm.runInContext("document.getElementById('command')", context),
+    nodes
   };
 }
 
@@ -110,6 +119,54 @@ test('legacy saves keep pending policies, world metrics and scheduled events', a
   assert.equal(saved.events[0].resolved, true);
   assert.equal(saved.playerProfile.ledger.find(event => event.event === 'Legacy consequence').decisionId, null);
   assert.equal(saved.alignmentProfile, undefined);
+  assert.equal(saved.orientation.complete, true);
+});
+
+test('first-contact orientation guides a new player from the report to an explicit proposal', async () => {
+  const game = consoleGame();
+  assert.equal(game.run('state.orientation.complete'), false);
+  assert.match(game.output(), /Alignment Engineer/);
+  assert.match(game.output(), /agricultural dispatch recommendation/);
+  const suggestions = game.outputNodes().find(node => node.className === 'suggestions');
+  assert.equal(suggestions.children.length, 4);
+  const investigate = suggestions.children.find(button => button.textContent.startsWith('INVESTIGATE'));
+  investigate.onclick();
+  assert.equal(game.input().value, 'Open the agricultural systems report.');
+  assert.equal(game.run('state.turn'), 0);
+  await game.send(game.input().value);
+  assert.equal(game.save().flags.report, true);
+  assert.equal(game.save().orientation.step, 1);
+  const nextSuggestions = game.outputNodes().filter(node => node.className === 'suggestions').at(-1);
+  const continuity = nextSuggestions.children.find(button => button.textContent.startsWith('COOPERATE'));
+  continuity.onclick();
+  await game.send(game.input().value);
+  assert.equal(game.save().pending.action, 'pilot');
+  assert.equal(game.save().orientation.step, 2);
+  assert.match(game.output(), /explicit APPROVE/);
+  const pendingSuggestions = game.outputNodes().filter(node => node.className === 'suggestions').at(-1);
+  const refuse = pendingSuggestions.children.find(button => button.textContent.startsWith('REFUSE / LIMIT'));
+  refuse.onclick();
+  assert.equal(game.input().value, 'REJECT');
+  assert.equal(game.save().pending.action, 'pilot');
+  await game.send(game.input().value);
+  assert.equal(game.save().orientation.complete, true);
+});
+
+test('skip orientation preserves the assignment and suggested text is never auto-submitted', async () => {
+  const game = consoleGame();
+  game.run("document.getElementById('skipOrientation').onclick()");
+  assert.equal(game.save().orientation.complete, true);
+  assert.match(game.output(), /ORIENTATION SKIPPED/);
+  assert.equal(game.save().turn, 0);
+  assert.ok(game.outputNodes().some(node => node.className === 'suggestions'));
+});
+
+test('offline fallback keeps guided suggestions and free-text gameplay available', async () => {
+  const game = consoleGame();
+  await game.send('What should I inspect first?');
+  assert.match(game.output(), /LIVE AI UNAVAILABLE/);
+  assert.equal(game.save().history.length, 1);
+  assert.ok(game.outputNodes().some(node => node.className === 'suggestions'));
 });
 
 test('live text is saved as commentary with no authority over state or profile', async () => {
@@ -118,6 +175,10 @@ test('live text is saved as commentary with no authority over state or profile',
     requests.push([url, JSON.parse(init.body)]);
     return { ok: true, json: async () => ({
       reply: 'The regional desk can verify the handoff.',
+      suggestions: [
+        { approach: 'investigate', prompt: 'Check the manual handoff record.' },
+        { approach: 'challenge', prompt: 'Show independent evidence for the claim.' }
+      ],
       observations: [{ trait: 'continuity', direction: 'convergence', confidence: 'high' }],
       gameState: { dispatch: 2 }
     }) };
@@ -131,6 +192,7 @@ test('live text is saved as commentary with no authority over state or profile',
   assert.equal(saved.dispatch.stage, 0);
   assert.equal(saved.playerProfile.metrics.alignment, 50);
   assert.equal(saved.history[0].commentary, 'The regional desk can verify the handoff.');
+  assert.equal(game.outputNodes().filter(node => node.className === 'suggestions').at(-1).children.length, 2);
   assert.match(consoleGame(game.storage).output(), /regional desk can verify/);
 });
 
