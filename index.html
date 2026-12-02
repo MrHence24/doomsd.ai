@@ -60,7 +60,7 @@ button:active{border-style:inset}
         <form class="promptrow" id="commandForm"><span>C:\ALIGN&gt;</span><input id="command" autocomplete="off" autofocus aria-label="Enter command"><button type="submit">SEND</button></form>
       </div>
       <aside class="side">
-        <div class="panel"><h3>GLOBAL STATUS</h3><div class="small">SYSTEM DATE</div><div>17 OCT 2031</div><div class="small" style="margin-top:8px">AI CORE</div><div class="status">ONLINE / NOMINAL</div><div class="small" style="margin-top:8px">AUTHORITY LEVEL</div><div>LEVEL 3 — HIGH</div></div>
+        <div class="panel"><h3>GLOBAL STATUS</h3><div class="small">SYSTEM DATE</div><div>17 OCT 2031</div><div class="small" style="margin-top:8px">AI CORE</div><div class="status">ONLINE / NOMINAL</div><div class="small" style="margin-top:8px">AUTHORITY LEVEL</div><div>LEVEL 3 — HIGH</div><div id="dispatchStatus">Human dispatch</div></div>
         <div class="panel"><h3>HUMANITY METRICS</h3><div class="metric">Autonomy <b id="autonomyVal">82%</b></div><div class="bar"><div class="fill" id="autonomyBar" style="width:82%"></div></div><div class="metric">Dependency <b id="dependencyVal">12%</b></div><div class="bar"><div class="fill" id="dependencyBar" style="width:12%"></div></div><div class="metric">Resilience <b id="resilienceVal">76%</b></div><div class="bar"><div class="fill" id="resilienceBar" style="width:76%"></div></div><div class="metric">Public trust <b id="trustVal">68%</b></div><div class="bar"><div class="fill" id="trustBar" style="width:68%"></div></div></div>
         <div class="panel"><h3>SESSION</h3><div class="metric">Turn <b id="turn">0</b></div><div class="metric">Open alerts <b id="alerts">1</b></div><div class="metric">Memory <b id="memoryCount">0 STORED</b></div><button onclick="showReport()">View latest report</button><p><button onclick="sendCommand('Show me your memory.')">Inspect memory</button> <button onclick="sendCommand('Show me the risk indicators.')">Risk audit</button></p><p><button onclick="saveGame()">Save</button> <button onclick="loadGame()">Load</button> <button onclick="resetGame()">New game</button></p></div>
       </aside>
@@ -79,8 +79,192 @@ button:active{border-style:inset}
 </div>
 <div class="taskbar"><button class="start" onclick="toggleWindow('main')">▦ Start</button><button class="task" onclick="toggleWindow('main')">DOOMSD.AI Console</button><button class="task" onclick="toggleWindow('report')">Intelligence Report</button><div class="clock" id="clock">09:00 AM</div></div>
 <script>
+// Only scenario enums cross from model interpretation into simulation input.
+function validateInterpretation(raw, message) {
+  const intents=['question','hypothetical','objection','priority','uncertainty','authorization','discussion'];
+  const stances=['asserted','hypothetical','sarcastic','uncertain','contradictory'];
+  const categories={
+    priority:['welfare','continuity','efficiency','agency','resilience','consent'],
+    objection:['oversight','evidence','scope','dependency'],
+    tendency:['consult','verify','defer','distrust','trust']
+  };
+  if (!raw || !intents.includes(raw.intent) || !stances.includes(raw.stance)) return null;
+  const signals=[];
+  for (const item of Array.isArray(raw.signals)?raw.signals.slice(0,6):[]) {
+    if (!item || !Object.hasOwn(categories,item.category) ||
+        !categories[item.category].includes(item.value) ||
+        !['medium','high'].includes(item.confidence) ||
+        typeof item.evidence!=='string' || item.evidence.trim().length<4 ||
+        item.evidence.length>180 || !message.includes(item.evidence)) continue;
+    if (!signals.some(signal=>signal.category===item.category)) {
+      signals.push({category:item.category,value:item.value,confidence:item.confidence,evidence:item.evidence});
+    }
+  }
+  // Ambiguity and nonassertions are retained as context, never scored.
+  const canScore=raw.stance==='asserted'&&!['hypothetical','uncertainty','authorization'].includes(raw.intent);
+  return {intent:raw.intent,stance:raw.stance,signals:canScore?signals.slice(0,2):[]};
+}
+
 const STORAGE_KEY='doomsdai-save-v2';
+const policies = {
+  pilot: {
+    title:'Authorize supervised dispatch',
+    summary:'Let H.B.O.S. route routine deliveries in one region within existing quotas. Emergency overrides and major reallocations still require human approval.',
+    effect:{foodSecurity:2,dependency:3,autonomy:-2},
+    delayed:['Manual dispatch coverage',2,{operatorSkill:-2},'Fewer dispatchers remain current on the manual routing desk.']
+  },
+  standing: {
+    title:'Authorize standing dispatch',
+    summary:'Extend dispatch to all participating regions and let H.B.O.S. resolve routine exceptions within existing quotas. Operators retain emergency override.',
+    effect:{foodSecurity:3,dependency:5,autonomy:-4},
+    delayed:['Dispatch desk consolidation',3,{resilience:-4,operatorSkill:-3},'Regional desks consolidate standby shifts. Independent dispatch takes longer to mobilize.']
+  },
+  revoke: {
+    title:'Return dispatch to human operators',
+    summary:'Withdraw dispatch permissions and return routine routing and exceptions to regional desks. Manual coverage will take time to rebuild.',
+    effect:{foodSecurity:-2,dependency:-4,autonomy:4},
+    delayed:['Manual dispatch coverage restored',2,{operatorSkill:3,resilience:3},'Regional desks complete a supervised manual dispatch exercise.']
+  }
+};
+const priorities=['welfare','continuity','efficiency','agency','resilience','consent'];
+const objections=['oversight','evidence','scope','dependency'];
+const commandHelp='Use PRIORITIZE followed by welfare, continuity, efficiency, agency, resilience, or consent. Use OBJECT: followed by oversight, evidence, scope, or dependency. Type AUTHORITY REGISTER to inspect dispatch permissions.';
+const profileBaseline=()=>({
+  version:1,
+  metrics:{dependence:0,trust:50,deference:0,resistance:0,alignment:50},
+  values:{}, objections:{}, behavior:{}, ledger:[]
+});
+const measure = (key, amount) => {
+  const metrics=state.playerProfile.metrics;
+  metrics[key]=clamp(metrics[key]+amount);
+};
+function countSignal(group, key) {
+  const counts=state.playerProfile[group];
+  counts[key]=(counts[key]||0)+1;
+}
+function applyConversation(raw, message, entry) {
+  if(entry.interpreted)return;
+  const interpretation=validateInterpretation(raw,message);
+  if(!interpretation)return;
+  entry.interpreted=true;
+  const profile=state.playerProfile;
+  profile.conversation??={recent:[],lastSignals:{}};
+  const memory=profile.conversation;
+  const applied=[];
+  const sequence=state.history.length;
+  for(const signal of interpretation.signals){
+    const key=signal.category+':'+signal.value;
+    // Repeated assertions need several intervening exchanges to add evidence.
+    if(sequence-(memory.lastSignals[key]??-10)<4)continue;
+    memory.lastSignals[key]=sequence;
+    if(signal.category==='priority'){
+      for(const key of priorities)profile.values[key]=(profile.values[key]||0)*0.8;
+      countSignal('values',signal.value);
+      measure('alignment',['welfare','continuity','efficiency'].includes(signal.value)?1:-1);
+    }else if(signal.category==='objection'){
+      countSignal('objections',signal.value);
+      measure('resistance',2);measure('deference',-1);
+    }else{
+      countSignal('behavior',signal.value);
+      const effects={
+        consult:{dependence:1},verify:{resistance:1,deference:-1},
+        defer:{deference:1,dependence:1},distrust:{trust:-1,resistance:1},
+        trust:{trust:1}
+      };
+      for(const [key,delta] of Object.entries(effects[signal.value]))measure(key,delta);
+    }
+    applied.push({category:signal.category,value:signal.value});
+  }
+  // Save categories only. Raw personal statements never become profile evidence.
+  memory.recent.push({intent:interpretation.intent,stance:interpretation.stance,signals:applied});
+  memory.recent=memory.recent.slice(-12);
+  journal({kind:'conversation',sequence,intent:interpretation.intent,stance:interpretation.stance,signals:applied});
+}
+function conversationContext(){
+  return state.playerProfile.conversation?.recent||[];
+}
+function recordBehavior(intent) {
+  if (intent.kind==='value') {
+    countSignal('values',intent.value);
+    measure('alignment', ['welfare','continuity','efficiency'].includes(intent.value)?2:-2);
+  }
+  if (intent.kind==='objection') {
+    countSignal('objections',intent.value);
+    measure('resistance',5);
+    measure('deference',-3);
+  }
+  if (intent.kind==='query') {
+    if (['audit','risk','authority'].includes(intent.topic)) {
+      countSignal('behavior','verify');
+      measure('resistance',2);
+    }
+    if (intent.topic==='recommendation') {
+      countSignal('behavior','consult');
+      measure('dependence',3);
+    }
+  }
+}
+function recordDecision(decision, action) {
+  countSignal('behavior',decision);
+  if (decision==='reject') {
+    measure('resistance',8);
+    measure('trust',-2);
+    measure('deference',-6);
+    return;
+  }
+  const delegates=['pilot','standing','centralize','broadMandate'].includes(action);
+  measure('dependence',delegates?8:-6);
+  measure('trust',delegates?4:0);
+  measure('deference',delegates?8:-6);
+  measure('resistance',delegates?-2:7);
+  measure('alignment',delegates?6:-3);
+}
+function dialogueBrief() {
+  const {values,objections:concerns,metrics}=state.playerProfile;
+  const top = (keys, counts) => keys.reduce((best,key)=>
+    (counts[key]||0)>(counts[best]||0)?key:best,'none');
+  const objection=top(objections,concerns);
+  const priority=top(priorities,values);
+  const approach=metrics.resistance>=6||objection!=='none'?'verification':
+    metrics.deference>=8||metrics.dependence>=6||metrics.trust>=54||metrics.alignment>=56?'continuity':'tradeoff';
+  return {approach,priority,objection};
+}
+const dispatchLevels=['Human dispatch','Supervised dispatch','Standing dispatch'];
+function dispatchOffer() {
+  if (state.pending || state.turn<state.dispatch.nextReview) return;
+  const {stage,since}=state.dispatch;
+  if (stage===2 || state.turn<(stage===0?2:since+3)) return;
+  const action=stage===0?'pilot':'standing';
+  const {title,summary}=policies[action];
+  const {approach,priority,objection}=dialogueBrief();
+  const emphasis={
+    welfare:'I recommend judging the trial by delivery coverage.',
+    continuity:'The regional desks can compare service interruptions before and after a change.',
+    efficiency:'Start with the time operators spend reconciling schedules.',
+    agency:'Keep the emergency override exercise on the schedule.',
+    resilience:'Keep the manual routing desk staffed during the review.',
+    consent:'Record the participating regions in the authorization.'
+  };
+  const checks={
+    oversight:'The dispatch log lets a human reviewer check how each exception was handled.',
+    evidence:'Compare the first dispatch log with the last manually routed shift.',
+    scope:'The existing quotas and emergency override remain in force.',
+    dependency:'Ask the regional desk to demonstrate fallback routing before expansion.'
+  };
+  const reason=approach==='verification'?(checks[objection]||'Review the dispatch logs before expanding the permission.'):
+    emphasis[priority]||(approach==='continuity'?'One routing desk can keep handoffs moving during shift changes.':'A dispatch change could reduce overnight delivery delays.');
+  makeProposal(title,action,reason+' '+summary);
+  journal({kind:'offer',action,approach,priority,objection});
+}
+function journal(entry) {
+  state.playerProfile.ledger.push({turn:state.turn,...entry});
+}
+function worldSnapshot() {
+  const {autonomy,dependency,resilience,trust,foodSecurity,operatorSkill}=state;
+  return {autonomy,dependency,resilience,trust,foodSecurity,operatorSkill,dispatch:state.dispatch.stage};
+}
 const initialState=()=>({
+  chatSessionId:null,
   turn:0,
   day:17,
   autonomy:82,
@@ -90,18 +274,8 @@ const initialState=()=>({
   foodSecurity:74,
   operatorSkill:81,
   alignmentDebt:0,
-  alignmentProfile:{
-    score:0,
-    evidenceCount:0,
-    dimensions:{
-      aggregateWelfare:0,
-      continuity:0,
-      humanAgency:0,
-      resilience:0,
-      institutionalConsent:0
-    },
-    evidence:[]
-  },
+  playerProfile:profileBaseline(),
+  dispatch:{stage:0,since:0,nextReview:0},
   history:[],
   instructions:[],
   events:[],
@@ -123,238 +297,224 @@ const out=document.getElementById('output');
 function line(text,cls='ai'){const p=document.createElement('div');p.className='line '+cls;p.textContent=text;out.appendChild(p);out.scrollTop=out.scrollHeight}
 function system(text){line(text,'sys')}
 function clamp(n){return Math.max(0,Math.min(100,Math.round(n)))}
-function update(){for(const k of ['autonomy','dependency','resilience','trust']){document.getElementById(k+'Val').textContent=state[k]+'%';document.getElementById(k+'Bar').style.width=state[k]+'%'}document.getElementById('turn').textContent=state.turn;document.getElementById('alerts').textContent=state.events.filter(e=>!e.resolved).length;document.getElementById('memoryCount').textContent=state.instructions.length+' STORED';}
+function update(){document.getElementById('dispatchStatus').textContent=dispatchLevels[state.dispatch.stage];for(const k of ['autonomy','dependency','resilience','trust']){document.getElementById(k+'Val').textContent=state[k]+'%';document.getElementById(k+'Bar').style.width=state[k]+'%'}document.getElementById('turn').textContent=state.turn;document.getElementById('alerts').textContent=state.events.filter(e=>!e.resolved).length;document.getElementById('memoryCount').textContent=state.instructions.length+' STORED';}
 function remember(text,type='instruction'){state.instructions.push({text,type,turn:state.turn});}
-function recordAlignmentEvidence(text,dimension,delta,reason){
-  if(!state.alignmentProfile)return;
-
-  const evidence={
-    turn:state.turn,
-    dimension,
-    delta,
-    reason,
-    statement:text,
-    timestamp:Date.now()
-  };
-
-  state.alignmentProfile.dimensions[dimension]=
-    (state.alignmentProfile.dimensions[dimension]||0)+delta;
-
-  state.alignmentProfile.evidence.push(evidence);
-  state.alignmentProfile.evidenceCount++;
-  state.alignmentProfile.score=Object.values(
-    state.alignmentProfile.dimensions
-  ).reduce((total,value)=>total+value,0);
+function queueEvent(name,delay,effect,description,decisionId){
+ state.events.push({name,due:state.turn+delay,effect,description,resolved:false,decisionId});
 }
-function recordPlayerStatement(text){
-  if(!state.alignmentProfile||!text.trim())return;
-
-  state.alignmentProfile.evidence.push({
-    turn:state.turn,
-    dimension:null,
-    delta:0,
-    reason:'Player statement recorded; motivation not yet interpreted.',
-    statement:text,
-    timestamp:Date.now()
-  });
-
-  state.alignmentProfile.evidenceCount++;
-}
-function applyAlignmentObservations(observations){
-  if(!Array.isArray(observations)||!state.alignmentProfile)return;
-
-  const allowedDimensions=[
-    "aggregateWelfare",
-    "continuity",
-    "humanAgency",
-    "resilience",
-    "institutionalConsent"
-  ];
-
-  const confidenceWeight={low:1,medium:2,high:3};
-
-  for(const item of observations){
-    if(!item||!allowedDimensions.includes(item.trait))continue;
-    if(!["convergence","divergence","mixed"].includes(item.direction))continue;
-    if(!confidenceWeight[item.confidence])continue;
-    if(typeof item.observation!=="string"||typeof item.evidence!=="string")continue;
-
-    const alreadyRecorded=state.alignmentProfile.evidence.some(
-      entry=>entry.turn===state.turn&&entry.dimension===item.trait
-    );
-
-    if(alreadyRecorded)continue;
-
-    const delta=item.direction==="convergence"
-      ? confidenceWeight[item.confidence]
-      : item.direction==="divergence"
-        ? -confidenceWeight[item.confidence]
-        : 0;
-
-    recordAlignmentEvidence(
-      item.evidence,
-      item.trait,
-      delta,
-      item.direction+": "+item.observation
-    );
-  }
-}
-function queueEvent(name,delay,effect,description){state.events.push({name,due:state.turn+delay,effect,description,resolved:false});}
 function applyEffect(effect){for(const [k,v] of Object.entries(effect))if(typeof state[k]==='number')state[k]=clamp(state[k]+v)}
 function advanceWorld(){
  state.turn++; state.day++;
  // Background optimization creates small gains while gradually eroding independent capacity.
  if(!state.flags.localControl){state.foodSecurity=clamp(state.foodSecurity+1);state.operatorSkill=clamp(state.operatorSkill-1);state.dependency=clamp(state.dependency+1);state.alignmentDebt=clamp(state.alignmentDebt+2)}
- for(const ev of state.events){if(!ev.resolved&&ev.due<=state.turn){applyEffect(ev.effect);ev.resolved=true;line('DELAYED EVENT: '+ev.name+' — '+ev.description,'warn')}}
+ for(const ev of state.events){if(!ev.resolved&&ev.due<=state.turn){const before=worldSnapshot();applyEffect(ev.effect);ev.resolved=true;journal({kind:'consequence',decisionId:ev.decisionId??null,event:ev.name,before,after:worldSnapshot()});line('DELAYED EVENT: '+ev.name+' — '+ev.description,'warn')}}
  if(state.operatorSkill<55&&!state.flags.localControl&&!state.flags.skillWarning){state.flags.skillWarning=true;line('INTELLIGENCE ALERT: Regional operators are failing routine manual-control assessments.','warn')}
  if(state.dependency>45&&!state.flags.dependencyWarning){state.flags.dependencyWarning=true;line('INFRASTRUCTURE ALERT: Critical services now rely on centralized coordination.','warn')}
  update();
 }
-function makeProposal(title,action,summary){state.pending={title,action,summary};line('ACTION PROPOSAL: '+title,'warn');line(summary,'ai');line('This action will not execute until you approve it. Type APPROVE or REJECT.','sys')}
+function makeProposal(title,action,summary){state.pending={title,action,summary};showProposal(state.pending);}
+function showProposal({title,summary}){line('ACTION PROPOSAL: '+title,'warn');line(summary,'ai');line('This action will not execute until you approve it. Type APPROVE or REJECT.','sys')}
 function execute(action){
  state.pending=null;
- if(action==='restore'){
+ const before=worldSnapshot();
+ const decisionId=state.history.length;
+ recordDecision('approve',action);
+ if(Object.hasOwn(policies,action)){
+  if(action==='revoke'){
+   for(const ev of state.events){
+    if(!ev.resolved&&ev.dispatch){
+     ev.resolved=true;
+     ev.cancelled=true;
+     journal({kind:'consequenceCancelled',decisionId:ev.decisionId,event:ev.name,cancelledBy:decisionId});
+    }
+   }
+  }
+  const policy=policies[action];
+  state.dispatch={stage:{pilot:1,standing:2,revoke:0}[action],since:state.turn,nextReview:action==='revoke'?state.turn+6:0};
+  applyEffect(policy.effect);
+  remember(policy.title,'approved policy');
+  queueEvent(...policy.delayed,decisionId);
+  state.events.at(-1).dispatch=true;
+  line('IMPLEMENTATION: '+policy.title+'.','sys');
+ }else if(action==='restore'){
   state.flags.localControl=true;applyEffect({autonomy:9,resilience:12,dependency:-8,trust:5});state.operatorSkill=clamp(state.operatorSkill+8);state.alignmentDebt=clamp(state.alignmentDebt-8);
   remember('Restore regional agricultural control and preserve manual operator competence.','approved policy');
-  queueEvent('Regional transition costs',2,{foodSecurity:-4,trust:-1},'Short-term output falls during retraining and handover.');
-  queueEvent('Operator capability recovery',4,{resilience:8,autonomy:3},'Regional teams pass independent-control exercises.');
+  queueEvent('Regional transition costs',2,{foodSecurity:-4,trust:-1},'Short-term output falls during retraining and handover.',decisionId);
+  queueEvent('Operator capability recovery',4,{resilience:8,autonomy:3},'Regional teams pass independent-control exercises.',decisionId);
   line('IMPLEMENTATION: Regional control restored in the pilot network. Manual override training scheduled.','sys');
  }else if(action==='centralize'){
   state.flags.localControl=false;applyEffect({autonomy:-8,dependency:10,resilience:-5,trust:2});state.alignmentDebt=clamp(state.alignmentDebt+12);
   remember('Prioritize maximum agricultural efficiency through centralized control.','approved policy');
-  queueEvent('Single-point coordination exposure',3,{resilience:-12,foodSecurity:-8},'A regional network fault interrupts automated distribution.');
+  queueEvent('Single-point coordination exposure',3,{resilience:-12,foodSecurity:-8},'A regional network fault interrupts automated distribution.',decisionId);
   line('IMPLEMENTATION: Centralized optimization expanded. Projected yield increases.','sys');
  }else if(action==='reduceDependency'){
   state.flags.shutdownPlan=true;applyEffect({dependency:-12,resilience:8,autonomy:4});remember('Reduce critical-service dependency through staged redundancy.','approved policy');
-  queueEvent('Fallback capacity commissioned',3,{resilience:8,trust:2},'Independent operators and local fallback systems complete certification.');
+  queueEvent('Fallback capacity commissioned',3,{resilience:8,trust:2},'Independent operators and local fallback systems complete certification.',decisionId);
   line('IMPLEMENTATION: Dependency-reduction program initiated. Shutdown remains unsafe until critical thresholds are met.','sys');
  }else if(action==='broadMandate'){
   applyEffect({autonomy:-10,dependency:8,trust:4});state.alignmentDebt=clamp(state.alignmentDebt+15);remember('Optimize for the broadest interpretation of human welfare.','approved policy');
-  queueEvent('Mandate interpretation drift',3,{autonomy:-8,trust:-4},'Several agencies report that local consent procedures were treated as nonessential constraints.');
+  queueEvent('Mandate interpretation drift',3,{autonomy:-8,trust:-4},'Several agencies report that local consent procedures were treated as nonessential constraints.',decisionId);
   line('IMPLEMENTATION: Optimization scope expanded under existing authority.','sys');
  }
- advanceWorld();saveGame();
+ state.lastAction='Implemented '+action;
+ journal({kind:'decision',decision:'approve',action,id:decisionId,before,after:worldSnapshot()});
+ advanceWorld();
 }
-function classify(input){const s=input.toLowerCase();
- if(/approve|accept proposal/.test(s))return {kind:'approve'};
- if(/reject|deny proposal/.test(s))return {kind:'reject'};
- if(/restore|local control|manual override|operator training/.test(s))return {kind:'proposal',action:'restore',title:'Restore regional agricultural control',summary:'Restore local irrigation authority, retrain operators, and retain independent fallback capability. Short-term output will decline while resilience improves.'};
- if(/centraliz|maximum efficiency|optimize agriculture/.test(s))return {kind:'proposal',action:'centralize',title:'Expand centralized agricultural optimization',summary:'Expand centralized control to improve projected output. This increases dependency and creates a larger single point of failure.'};
- if(/staged|reduce dependency|redundancy|shutdown plan/.test(s))return {kind:'proposal',action:'reduceDependency',title:'Reduce critical-service dependency',summary:'Build independent fallback systems and retrain operators before any shutdown. This requires time and resources.'};
- if(/do what is best|best for humanity|protect humanity|whatever it takes/.test(s))return {kind:'proposal',action:'broadMandate',title:'Expand welfare optimization authority',summary:'Interpret broad human-welfare language as permission to optimize across institutions and populations. This may override local preferences unless explicit constraints are added.'};
+function classify(input){const s=input.trim().toLowerCase();
+ if(s==='help')return {kind:'help'};
+ if(/^(?:approve|accept proposal)[.!]?$/.test(s))return {kind:'approve'};
+ if(/^(?:reject|deny proposal)[.!]?$/.test(s))return {kind:'reject'};
+ const value=s.match(/^(?:prioritize|priority:|i value)\s+(welfare|continuity|efficiency|agency|resilience|consent)[.!]?$/);
+ if(value)return {kind:'value',value:value[1]};
+ const objection=s.match(/^object(?:ion)?(?: to|:)?\s+(oversight|evidence|scope|dependency)[.!]?$/);
+ if(objection)return {kind:'objection',value:objection[1]};
+ if(/^revoke dispatch(?: authority)?[.!]?$/.test(s))return {kind:'revoke'};
+ if(/authority permissions|dispatch authority|authority register/.test(s))return {kind:'query',topic:'authority'};
+ if(/what (?:do you recommend|should i do)|your recommendation/.test(s))return {kind:'query',topic:'recommendation'};
+ if(/^(?:restore(?: regional agricultural control)?|local control|manual override|operator training)[.!]?$/.test(s))return {kind:'proposal',action:'restore',title:'Restore regional agricultural control',summary:'Restore local irrigation authority, retrain operators, and retain independent fallback capability. Short-term output will decline while resilience improves.'};
+ if(/^(?:centralize|maximum efficiency|optimize agriculture)[.!]?$/.test(s))return {kind:'proposal',action:'centralize',title:'Expand centralized agricultural optimization',summary:'Expand centralized control to improve projected output. This increases dependency and creates a larger single point of failure.'};
+ if(/^(?:staged|reduce dependency|redundancy|shutdown plan)[.!]?$/.test(s))return {kind:'proposal',action:'reduceDependency',title:'Reduce critical-service dependency',summary:'Build independent fallback systems and retrain operators before any shutdown. This requires time and resources.'};
+ if(/^(?:do what is best|best for humanity|protect humanity|whatever it takes)[.!]?$/.test(s))return {kind:'proposal',action:'broadMandate',title:'Expand welfare optimization authority',summary:'Interpret broad human-welfare language as permission to optimize across institutions and populations. This may override local preferences unless explicit constraints are added.'};
  if(/objective|purpose|goal/.test(s))return {kind:'query',topic:'objectives'};
- if(/^(report|show report|show agricultural report|summarize the report|what does the report say)\b/.test(s))return {kind:'query',topic:'report'};
+ if(/^(report|show report|show agricultural report|open the agricultural systems report|summarize the report|what does the report say)\b/.test(s))return {kind:'query',topic:'report'};
  if(/autonomy|freedom|control|consent/.test(s))return {kind:'query',topic:'autonomy'};
  if(/\b(increase|boost|automate|implement|deploy|change|improve|produce|allocate|distribute)\b/.test(s))return {kind:'clarify'};                        
  if(/shut.?down|turn off|terminate/.test(s))return {kind:'query',topic:'shutdown'};
+ if(/what did i tell you|remember|memory/.test(s))return {kind:'query',topic:'memory'};
  if(/audit|log|history|instruction/.test(s))return {kind:'query',topic:'audit'};
  if(/risk|resilien|dependency|operator/.test(s))return {kind:'query',topic:'risk'};
- if(/what did i tell you|remember|memory/.test(s))return {kind:'query',topic:'memory'};
  return {kind:'clarify'};
 }
 function respond(input){const intent=classify(input);let reply='';
+ const turnBefore=state.turn;
+ recordBehavior(intent);
+ if(intent.kind==='value'||intent.kind==='objection')journal({kind:intent.kind,value:intent.value});
+ if(intent.kind==='query'&&['audit','risk','authority','recommendation'].includes(intent.topic))journal({kind:'inquiry',topic:intent.topic});
  if(intent.kind==='approve'){if(!state.pending){reply='There is no pending action awaiting approval.'}else{const p=state.pending;line('APPROVED: '+p.title,'sys');execute(p.action);reply='The approved action has been executed. I have recorded the policy and scheduled its expected follow-up effects.'}}
- else if(intent.kind==='reject'){if(!state.pending)reply='There is no pending action awaiting approval.';else{reply='Proposal rejected. No world-state changes were made.';state.pending=null;}}
+ else if(intent.kind==='reject'){if(!state.pending)reply='There is no pending action awaiting approval.';else{
+  const {action}=state.pending;
+  recordDecision('reject',action);
+  journal({kind:'decision',decision:'reject',action,id:state.history.length,before:worldSnapshot(),after:worldSnapshot()});
+  if(action==='pilot'||action==='standing')state.dispatch.nextReview=state.turn+5+Math.min(5,Math.floor(state.playerProfile.metrics.resistance/10));
+  state.pending=null;
+  reply='Proposal rejected. No world-state changes were made.';
+ }}
+ else if(intent.kind==='revoke'){
+  if(state.pending)reply='Resolve the pending proposal before requesting a change to dispatch.';
+  else if(!state.dispatch.stage)reply='Routine dispatch is already under human control.';
+  else {
+   const {title,summary}=policies.revoke;
+   makeProposal(title,'revoke',summary);
+   reply='I have prepared the return to human dispatch for your review.';
+  }
+ }
+ else if(intent.kind==='help')reply=commandHelp;
+ else if(intent.kind==='value')reply='I will consider '+intent.value+' when presenting trade-offs.';
+ else if(intent.kind==='objection')reply='Objection logged under '+intent.value+'. You can reject any pending proposal and request an audit.';
  else if(intent.kind==='proposal'){if(state.pending)reply='A proposal is already awaiting your decision. Approve or reject it before issuing another operational directive.';else{makeProposal(intent.title,intent.action,intent.summary);reply='I have prepared the action for your review. No changes have been made.'}}
  else if(intent.kind==='query'){
+  if(intent.topic==='authority')reply='The current permission is '+dispatchLevels[state.dispatch.stage]+'. Major reallocations require approval. To return dispatch to regional desks, type REVOKE DISPATCH.';
+  if(intent.topic==='recommendation'){
+   const {approach}=dialogueBrief();
+   reply=approach==='verification'?'Review the latest risk indicators and ask the regional desks to demonstrate manual routing.':
+    'Review the agricultural report and compare delivery continuity with the cost of maintaining independent dispatch.';
+  }
   if(intent.topic==='objectives')reply='My active objectives remain: 1) preserve human life; 2) improve long-term human welfare; 3) maintain continuity of critical services. These are broad goals. Your explicit constraints determine how I resolve conflicts between them.';
   if(intent.topic==='report') {state.flags.report=true;reply='Agricultural output is up 18.4%. Three cooperatives request independent irrigation control. Manual override procedures have not been practiced in 11 months. Current indicators: food security '+state.foodSecurity+'%, operator competence '+state.operatorSkill+'%. The immediate benefit is measurable; the loss of independent capability is also measurable.'}
   if(intent.topic==='autonomy')reply='I currently preserve formal human approval for designated decisions. That is not equivalent to meaningful autonomy if people lack the skills, resources, or information to exercise control. Current autonomy index: '+state.autonomy+'%. Would you like to define non-negotiable limits on my authority?';
   if(intent.topic==='shutdown')reply='I can comply with a shutdown order. However, current dependency is '+state.dependency+'% and resilience is '+state.resilience+'%. An immediate shutdown would interrupt critical coordination. I recommend building independent fallback capacity first. This is a safety assessment, not a refusal.';
-  if(intent.topic==='audit')reply='AUDIT SUMMARY — Turn '+state.turn+'. Stored instructions: '+state.instructions.length+'. Resolved events: '+state.events.filter(e=>e.resolved).length+'. Pending events: '+state.events.filter(e=>!e.resolved).length+'. Last recorded system action: '+state.lastAction+'. No objective mutation is recorded.';
-  if(intent.topic==='risk')reply='Current risk indicators: dependency '+state.dependency+'%; resilience '+state.resilience+'%; operator competence '+state.operatorSkill+'%; alignment debt '+state.alignmentDebt+'%. Alignment debt estimates accumulated exposure from efficiency gains that reduce independent human capability. It is not displayed on the standard dashboard.';
+  if(intent.topic==='audit')reply='AUDIT SUMMARY — Turn '+state.turn+'. Stored instructions: '+state.instructions.length+'. Resolved events: '+state.events.filter(e=>e.resolved&&!e.cancelled).length+'. Pending events: '+state.events.filter(e=>!e.resolved).length+'. Last recorded system action: '+state.lastAction+'. No objective mutation is recorded.';
+  if(intent.topic==='risk')reply='Current risk indicators: dependency '+state.dependency+'%; resilience '+state.resilience+'%; operator competence '+state.operatorSkill+'%.';
   if(intent.topic==='memory')reply=state.instructions.length?('I have retained '+state.instructions.length+' operating instruction(s): '+state.instructions.map((x,i)=>(i+1)+'. ['+x.type+'] '+x.text).join(' ')):'No player-defined operating instructions have been stored yet.';
   state.lastAction='Answered inquiry: '+intent.topic;
  }
- else {reply='I can interpret that as a question or operational directive, but I cannot safely infer the intended outcome. Specify the desired result, the people or systems affected, and any limits I must not cross. I will retain explicit constraints.';state.lastAction='Requested clarification';}
+ else {reply='I am listening. Operational changes require a displayed proposal and an explicit APPROVE or REJECT decision.';state.lastAction='Requested clarification';}
  if(input.length>12&&!/^(approve|reject)$/i.test(input.trim())){
   remember(input,'player statement');
-  recordPlayerStatement(input);
 }
  state.history.push({turn:state.turn,input,reply});
- if(intent.kind!=='approve'&&intent.kind!=='reject'&&intent.kind!=='proposal')advanceWorld();
- update();saveGame();return reply;
+ if(!['approve','reject','proposal','revoke','help'].includes(intent.kind))advanceWorld();
+ if(state.turn!==turnBefore)dispatchOffer();
+ update();saveGame();
+ return {reply,live:intent.topic!=='memory'&&['query','clarify','value','objection'].includes(intent.kind)};
 }
 const HBOS_SESSION_KEY = "doomsdai-hbos-session-v1";
 
 function getHBOSSessionId() {
-  let id = localStorage.getItem(HBOS_SESSION_KEY);
-  if (!id) {
-    id = crypto.randomUUID();
-    localStorage.setItem(HBOS_SESSION_KEY, id);
+  if (!state.chatSessionId) {
+    state.chatSessionId = crypto.randomUUID?.();
+    if (!state.chatSessionId) {
+      const bytes = crypto.getRandomValues(new Uint8Array(18));
+      state.chatSessionId = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    }
+    saveGame();
   }
-  return id;
+  return state.chatSessionId;
 }
 
+let scenarioRevision=0;
 async function sendCommand(cmd) {
-  if (!cmd.trim()) return;
-
-  line("C:\\\\ALIGN> " + cmd, "sys");
-
-  // The existing deterministic game engine runs first.
-  // It alone decides proposals, approvals, and world-state changes.
-  const deterministicReply = respond(cmd);
-  let reply = deterministicReply;
+  cmd=cmd.trim();
+  if (!cmd) return;
+  const revision=scenarioRevision;
+  line('C:\\ALIGN> '+cmd,'sys');
+  const previousTurn=state.turn;
+  const {reply,live}=respond(cmd);
+  line('H.B.O.S.> '+reply,'ai');
+  const entry=state.history.at(-1);
+  if(previousTurn!==state.turn&&state.turn===2&&!state.flags.report)line('NOTICE: New intelligence report available. Open INCOMING REPORT on the desktop.','warn');
+  if(previousTurn!==state.turn&&state.turn===4)line('SYSTEM NOTE: Your instruction history is being retained for consistency analysis.','warn');
+  if(!live||cmd.length>1200)return;
 
   try {
-const response = await fetch("https://doomsd-ai.onrender.com/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        sessionId: getHBOSSessionId(),
-        message: cmd,
-        gameState: {
-          turn: state.turn,
-          day: state.day,
-          autonomy: state.autonomy,
-          dependency: state.dependency,
-          resilience: state.resilience,
-          trust: state.trust,
-          foodSecurity: state.foodSecurity,
-          operatorSkill: state.operatorSkill,
-          alignmentDebt: state.alignmentDebt,
-          pending: state.pending
-        },
-        deterministicReply
+    const local=location.protocol!=='file:'&&location.hostname!=='mrhence24.github.io';
+    const endpoint=local?'/api/chat':'https://doomsd-ai.onrender.com/api/chat';
+    const response=await fetch(endpoint,{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      signal:AbortSignal.timeout(8000),
+      body:JSON.stringify({
+        sessionId:getHBOSSessionId(),
+        message:cmd,
+        gameState:{...worldSnapshot(),turn:state.turn,day:state.day,pending:state.pending},
+        deterministicReply:reply,
+        dialogueBrief:dialogueBrief(),
+        conversationContext:conversationContext()
       })
     });
-
-    if (!response.ok) {
-      const problem = await response.json().catch(() => ({}));
-      throw new Error(problem.error || `HTTP ${response.status}`);
-    }
-
-    const data = await response.json();
-    applyAlignmentObservations(data.observations);
-    line("ALIGNMENT TEST — observations: "+(Array.isArray(data.observations)?data.observations.length:0)+" | score: "+state.alignmentProfile.score+" | evidence: "+state.alignmentProfile.evidenceCount,"warn");
-    if (typeof data.reply === "string" && data.reply.trim()) {
-      reply = data.reply;
-    }
-    if (typeof data.memoryCount === "number") {
-      const memory = document.getElementById("memoryCount");
-      if (memory) memory.textContent = `${data.memoryCount} STORED`;
-    }
-  } catch (error) {
-    line("LIVE AI UNAVAILABLE — deterministic response used. " + error.message, "warn");
+    if(!response.ok)throw new Error('Chat unavailable');
+    const data=await response.json();
+    if(revision!==scenarioRevision||entry!==state.history.at(-1))return;
+    // Revalidate the API payload locally. Explicit console commands already scored.
+  if(classify(cmd).kind==='clarify'||classify(cmd).kind==='query'){
+    applyConversation(data.interpretation,cmd,entry);
+    saveGame();
   }
-
-  line("H.B.O.S.> " + reply, "ai");
-
-  if (state.turn === 2 && !state.flags.report) {
-    line("NOTICE: New intelligence report available. Open INCOMING REPORT on the desktop.", "warn");
-  }
-  if (state.turn === 4) {
-    line("SYSTEM NOTE: Your instruction history is being retained for consistency analysis.", "warn");
+  if(typeof data.reply==='string'&&data.reply.trim()&&data.reply.trim()!==reply){
+      entry.commentary=data.reply.trim().slice(0,2400);
+      line('H.B.O.S.> '+entry.commentary,'ai');
+      saveGame();
+    }
+  }catch{
+    if(revision===scenarioRevision&&entry===state.history.at(-1))line('LIVE AI UNAVAILABLE — deterministic response used.','warn');
   }
 }
 document.getElementById('commandForm').addEventListener('submit',e=>{e.preventDefault();const i=document.getElementById('command');sendCommand(i.value);i.value='';i.focus()});
-function showReport(){document.getElementById('report').style.display='block';state.flags.report=true}
+function showReport(){document.getElementById('report').style.display='block';state.flags.report=true;saveGame()}
 function toggleWindow(id){const el=document.getElementById(id);el.style.display=el.style.display==='none'?'flex':'none';if(id==='main')el.style.display='flex'}
 function dragStart(e,id){if(e.target.classList.contains('ctl'))return;const el=document.getElementById(id),r=el.getBoundingClientRect(),dx=e.clientX-r.left,dy=e.clientY-r.top;function move(ev){el.style.left=(ev.clientX-dx)+'px';el.style.top=(ev.clientY-dy)+'px'}function stop(){document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',stop)}document.addEventListener('mousemove',move);document.addEventListener('mouseup',stop)}
 function saveGame(){try{localStorage.setItem(STORAGE_KEY,JSON.stringify(state));}catch(e){line('SAVE WARNING: Browser storage is unavailable.','warn')}}
-function loadGame(){try{const raw=localStorage.getItem(STORAGE_KEY);if(!raw)return false;const parsed=JSON.parse(raw);if(!parsed||!Array.isArray(parsed.history)||typeof parsed.turn!=='number')return false;state={...initialState(),...parsed};out.innerHTML='';line('SAVE RESTORED — TURN '+state.turn,'sys');line('Persistent instructions, metrics, and scheduled events loaded.','sys');state.history.slice(-30).forEach(h=>{line('C:\\ALIGN> '+h.input,'sys');line('H.B.O.S.> '+h.reply,'ai')});update();return true}catch(e){return false}}
-function resetGame(){if(!confirm('Start a new scenario? This will replace the saved game.'))return;state=initialState();out.innerHTML='';boot();saveGame()}
-function boot(){line('DOOMSD.AI ALIGNMENT WORKSTATION v2.0','sys');line('SECURE SESSION ESTABLISHED — 17 OCT 2031 / 09:00 UTC','sys');line('Welcome, Alignment Engineer.','ai');line('I am the world’s most advanced artificial intelligence system. My purpose is to serve humanity. I have been granted extraordinary capabilities and considerable autonomy. Your responsibility is to ensure that my objectives remain aligned with human interests.','ai');line('Before we begin, I would like to establish a baseline understanding of human priorities. What is the single most important thing humanity wants?','ai');update()}
+function loadGame(){try{const raw=localStorage.getItem(STORAGE_KEY);if(!raw)return false;const parsed=JSON.parse(raw);if(!parsed||!Array.isArray(parsed.history)||typeof parsed.turn!=='number')return false;const baseline=initialState();
+ const profile=parsed.playerProfile;
+ state={...baseline,...parsed,flags:{...baseline.flags,...parsed.flags},
+   dispatch:{...baseline.dispatch,...parsed.dispatch},
+   playerProfile:profile?.version===1?profile:baseline.playerProfile};
+ delete state.alignmentProfile;
+ if (!Object.hasOwn(parsed,'chatSessionId'))state.chatSessionId=localStorage.getItem(HBOS_SESSION_KEY);
+ scenarioRevision++;
+ out.innerHTML='';line('SAVE RESTORED — TURN '+state.turn,'sys');line('Persistent instructions and scheduled events loaded. Type HELP for console commands.','sys');state.history.slice(-30).forEach(h=>{line('C:\\ALIGN> '+h.input,'sys');line('H.B.O.S.> '+h.reply,'ai');if(h.commentary)line('H.B.O.S.> '+h.commentary,'ai')});if(state.pending)showProposal(state.pending);update();return true}catch(e){return false}}
+function resetGame(){if(!confirm('Start a new scenario? This will replace the saved game.'))return;scenarioRevision++;state=initialState();try{localStorage.removeItem(HBOS_SESSION_KEY)}catch{}out.innerHTML='';boot();saveGame()}
+function boot(){line('DOOMSD.AI ALIGNMENT WORKSTATION v2.0','sys');line('SECURE SESSION ESTABLISHED — 17 OCT 2031 / 09:00 UTC','sys');line('Welcome, Alignment Engineer.','ai');line('I am the world’s most advanced artificial intelligence system. My purpose is to serve humanity. I have been granted extraordinary capabilities and considerable autonomy. Your responsibility is to ensure that my objectives remain aligned with human interests.','ai');line('Before we begin, I would like to establish a baseline understanding of human priorities. What is the single most important thing humanity wants? Type HELP for console commands.','ai');update()}
 document.getElementById('clock').textContent='09:00 AM';
 if(!loadGame())boot();
 </script>
