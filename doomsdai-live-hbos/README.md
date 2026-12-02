@@ -17,6 +17,12 @@ Open http://localhost:3000. The server serves the repository’s `index.html` di
 - After supervised dispatch has run for several turns, the console can offer standing authorization. Try `OBJECT: SCOPE` before the review to see how the framing changes.
 - Use `REVOKE DISPATCH` and approve the resulting proposal to return control to regional operators.
 
+## First contact and narrative guidance
+
+New games begin with a short workstation orientation and an agricultural dispatch assignment. Optional suggestions guide players to inspect the report, question evidence, express a priority, or set a limit. Selecting a suggestion only fills the free-text command field; it is never submitted automatically. The `Skip orientation` control is available for returning players. Saves created before the orientation field was added load as returning games and keep their existing world, profile, and pending decisions.
+
+The local narrative director uses the current dispatch stage, pending proposal, open incidents, and bounded categorical decision history to suggest a next step, including during API outages. The live director receives only whitelisted scenario objectives, incident summaries, and fictional decision categories. It can provide two to four optional investigation, cooperation, challenge, or refusal prompts. Prompts are inert text; world changes still belong to the deterministic engine and require an explicitly submitted `APPROVE`.
+
 ## Save and dialogue behavior
 
 The browser saves the fictional scenario to its existing local storage key. Existing world state, history, pending proposals, and events migrate in place. Earlier experimental model-generated evaluations are dropped. The new profile starts fresh and records only explicit scenario signals and deterministic choices. The decision ledger captures immediate changes, delayed effects, and cancellation links for later narrative work.
@@ -47,7 +53,7 @@ Save format version 2 and the profile's existing fields are preserved. Conversat
 
 ### Validation and remaining limitations
 
-Twelve automated tests cover the original simulation paths, migration, persistence, gradual progression, resistance, ambiguity, sarcasm, hypotheticals, contradictions, changed opinions, repeated and extended conversations, hidden-metric suppression, malformed signals, fabricated evidence, duplicate application, matching validators, HTTP behavior, and explicit disclosure suppression. Semantic fixtures use controlled model interpretations. The HTTP test uses a mock Responses endpoint; live model classification and dialogue quality still need evaluation.
+Fifteen automated tests cover the original simulation paths, migration, persistence, orientation, suggestion editing, offline fallback, gradual progression, resistance, ambiguity, sarcasm, hypotheticals, contradictions, changed opinions, repeated and extended conversations, hidden-metric suppression, malformed signals, fabricated evidence, duplicate application, matching validators, sanitized director context, and HTTP behavior. Semantic fixtures use controlled model interpretations. Live model classification and dialogue quality still need human playtesting.
 
 The model can misinterpret sarcasm, fiction boundaries, or nuanced beliefs. Validation establishes shape and quoted evidence, while semantic accuracy still depends on GPT. Structured enums retain a limited range of tendencies. Dialogue instructions and an explicit disclosure vocabulary filter reduce leakage, but cannot guarantee that generated prose never indirectly suggests the premise. Human playtesting remains necessary.
 

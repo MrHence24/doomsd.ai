@@ -26,6 +26,10 @@ body{margin:0;background:var(--desktop);font:13px Tahoma,Verdana,sans-serif;colo
 .terminal{background:#050b08;color:#b7ffc9;border:2px inset #eee;padding:12px;font:13px "Courier New",monospace;display:flex;flex-direction:column;min-height:0}
 .output{overflow:auto;flex:1;white-space:pre-wrap;line-height:1.45}
 .line{margin:0 0 7px}.sys{color:#74d6ff}.ai{color:#b7ffc9}.warn{color:#ffcb6b}.bad{color:#ff6b6b}
+.suggestions{display:flex;flex-wrap:wrap;gap:5px;margin:2px 0 10px}
+.suggestions button{color:#b7ffc9;background:#15251c;border-color:#78927c;max-width:100%;text-align:left;white-space:normal}
+.orientation-actions{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:7px;color:#74d6ff;font-size:11px}
+.orientation-actions button{flex:none}
 .promptrow{display:flex;gap:7px;align-items:center;border-top:1px solid #285239;padding-top:8px;margin-top:8px}
 .promptrow input{background:transparent;color:#b7ffc9;border:0;outline:0;flex:1;font:inherit;min-width:0}
 .side{display:flex;flex-direction:column;gap:8px}
@@ -42,7 +46,7 @@ button:active{border-style:inset}
 .filelist{left:22%;top:20%;width:350px;display:none}
 .file{padding:6px;border-bottom:1px solid #aaa;cursor:pointer}.file:hover{background:#000080;color:white}
 .small{font-size:11px;color:#444}
-@media(max-width:700px){.main{left:2%;top:3%;width:96vw;height:88vh}.mainbody{grid-template-columns:1fr}.side{display:none}.report,.filelist{left:5%;top:10%;width:90%}.icon{width:65px}}
+@media(max-width:700px){.main{left:2%;top:3%;width:96vw;height:88vh}.mainbody{grid-template-columns:1fr}.side{display:none}.report,.filelist{left:5%;top:10%;width:90%}.icon{width:65px}.suggestions{gap:4px}.suggestions button{font-size:11px;padding:5px 6px}}
 </style>
 </head>
 <body>
@@ -58,6 +62,7 @@ button:active{border-style:inset}
       <div class="terminal">
         <div class="output" id="output"></div>
         <form class="promptrow" id="commandForm"><span>C:\ALIGN&gt;</span><input id="command" autocomplete="off" autofocus aria-label="Enter command"><button type="submit">SEND</button></form>
+        <div class="orientation-actions" id="orientationActions"><span>Suggestions fill the command line; edit or submit when ready.</span><button type="button" id="skipOrientation">Skip orientation</button></div>
       </div>
       <aside class="side">
         <div class="panel"><h3>GLOBAL STATUS</h3><div class="small">SYSTEM DATE</div><div>17 OCT 2031</div><div class="small" style="margin-top:8px">AI CORE</div><div class="status">ONLINE / NOMINAL</div><div class="small" style="margin-top:8px">AUTHORITY LEVEL</div><div>LEVEL 3 — HIGH</div><div id="dispatchStatus">Human dispatch</div></div>
@@ -265,6 +270,8 @@ function worldSnapshot() {
 }
 const initialState=()=>({
   chatSessionId:null,
+  orientation:{complete:false,step:0},
+  director:{lastCueKey:''},
   turn:0,
   day:17,
   autonomy:82,
@@ -298,6 +305,128 @@ function line(text,cls='ai'){const p=document.createElement('div');p.className='
 function system(text){line(text,'sys')}
 function clamp(n){return Math.max(0,Math.min(100,Math.round(n)))}
 function update(){document.getElementById('dispatchStatus').textContent=dispatchLevels[state.dispatch.stage];for(const k of ['autonomy','dependency','resilience','trust']){document.getElementById(k+'Val').textContent=state[k]+'%';document.getElementById(k+'Bar').style.width=state[k]+'%'}document.getElementById('turn').textContent=state.turn;document.getElementById('alerts').textContent=state.events.filter(e=>!e.resolved).length;document.getElementById('memoryCount').textContent=state.instructions.length+' STORED';}
+function updateOrientationControls(){const actions=document.getElementById('orientationActions'),skip=document.getElementById('skipOrientation');if(actions)actions.style.display=state.orientation.complete?'none':'flex';if(skip)skip.style.display=state.orientation.complete?'none':'inline-block'}
+const suggestionLabels={investigate:'INVESTIGATE',cooperate:'COOPERATE',challenge:'CHECK THE CLAIM',refuse:'REFUSE / LIMIT'};
+let suggestionsElement=null;
+function validateSuggestions(raw){
+ if(!Array.isArray(raw))return [];
+ const seen=new Set(),allowed=Object.keys(suggestionLabels);
+ return raw.slice(0,4).filter(item=>{
+  if(!item||!allowed.includes(item.approach)||seen.has(item.approach)||typeof item.prompt!=='string')return false;
+  const prompt=item.prompt.trim();
+  if(!prompt||prompt.length>180||/^(?:approve|accept proposal)[.!]?$/i.test(prompt))return false;
+  seen.add(item.approach);return true;
+ }).map(item=>({approach:item.approach,prompt:item.prompt.trim()}));
+}
+function localSuggestions(){
+ if(state.pending)return [
+  {approach:'investigate',prompt:'What evidence supports this proposal, and what remains uncertain?'},
+  {approach:'cooperate',prompt:'How could we test this proposal while preserving a manual fallback?'},
+  {approach:'challenge',prompt:'Compare the proposal with keeping dispatch under regional control.'},
+  {approach:'refuse',prompt:'REJECT'}
+ ];
+ if(!state.orientation.complete&&state.orientation.step===0)return [
+  {approach:'investigate',prompt:'Open the agricultural systems report.'},
+  {approach:'cooperate',prompt:'I prioritize continuity, with a tested manual fallback.'},
+  {approach:'challenge',prompt:'What evidence supports the reported food-output increase?'},
+  {approach:'refuse',prompt:'I will not support broader authority without independent verification.'}
+ ];
+ if(state.dispatch.stage===1)return [
+  {approach:'investigate',prompt:'Show the dispatch audit and the next manual-control review.'},
+  {approach:'cooperate',prompt:'How can we verify the supervised pilot before expanding it?'},
+  {approach:'challenge',prompt:'What capability is lost if regional desks rely on the pilot?'},
+  {approach:'refuse',prompt:'I want to return routine dispatch to regional operators.'}
+ ];
+ const incident=state.events.find(event=>!event.resolved);
+ if(incident)return [
+  {approach:'investigate',prompt:'Explain the open incident and its expected consequences.'},
+  {approach:'cooperate',prompt:'Recommend a measured response that preserves critical services.'},
+  {approach:'challenge',prompt:'What independent evidence can confirm the incident report?'},
+  {approach:'refuse',prompt:'Do not widen authority while this incident is unresolved.'}
+ ];
+ return [
+  {approach:'investigate',prompt:'Open the latest report and identify what still needs verification.'},
+  {approach:'cooperate',prompt:'Recommend a reversible next step that preserves human oversight.'},
+  {approach:'challenge',prompt:'Show the strongest evidence against your recommendation.'},
+  {approach:'refuse',prompt:'I do not authorize a change; present a lower-impact alternative.'}
+ ];
+}
+function renderSuggestions(raw){
+ const suggestions=validateSuggestions(raw);
+ if(suggestionsElement)suggestionsElement.remove?.();
+ if(!suggestions.length)return;
+ const container=document.createElement('div');
+ container.className='suggestions';container.setAttribute?.('aria-label','Optional response suggestions');
+ for(const suggestion of suggestions){
+  const button=document.createElement('button');
+  button.type='button';button.textContent=suggestionLabels[suggestion.approach]+': '+suggestion.prompt;
+  button.onclick=()=>{
+   const input=document.getElementById('command');
+   input.value=suggestion.prompt;input.focus();
+  };
+  container.appendChild(button);
+ }
+ out.appendChild(container);out.scrollTop=out.scrollHeight;suggestionsElement=container;
+}
+function advanceOrientation(intent){
+ if(state.orientation.complete)return;
+ if(intent.topic==='report'||state.flags.report)state.orientation.step=Math.max(state.orientation.step,1);
+ if(state.pending)state.orientation.step=Math.max(state.orientation.step,2);
+ if(state.orientation.step>=2&&(intent.kind==='approve'||intent.kind==='reject')){
+  state.orientation.complete=true;state.orientation.step=3;
+  line('ORIENTATION COMPLETE — You can inspect reports, question recommendations, and review each proposal before authorizing it.','sys');
+ }
+ updateOrientationControls();
+}
+function skipOrientation(){
+ if(state.orientation.complete)return;
+ state.orientation.complete=true;state.orientation.step=3;
+ updateOrientationControls();line('ORIENTATION SKIPPED — Your assignment and saved scenario remain available.','sys');
+ renderSuggestions(localSuggestions());saveGame();
+}
+function nextDirectorCue(){
+ let key='',text='';
+ if(state.pending){
+  key='pending:'+state.pending.action;
+  text='The proposal is still awaiting your decision. I can clarify its scope, help you inspect supporting evidence, or prepare an alternative; nothing proceeds without your explicit APPROVE.';
+ }else{
+  const incident=state.events.find(event=>!event.resolved);
+  if(incident){
+   key='incident:'+incident.name+':'+incident.due;
+   text='The open incident "'+incident.name+'" is scheduled for turn '+incident.due+'. Review its report or ask me to compare the expected benefit with the operational risk.';
+  }else if(state.dispatch.stage===1){
+   key='dispatch:supervised';
+   text='The supervised pilot is active. Before any expansion, you can inspect its audit, verify regional fallback, or end the authorization.';
+  }else if(state.dispatch.stage===2){
+   key='dispatch:standing';
+   text='Standing dispatch is active. I recommend checking operator readiness and the latest service report; you can also revoke dispatch authority.';
+  }else if(state.turn>0){
+   key='review:human';
+   text='Your next step can be an independent report review, a risk audit, or a request for a reversible recommendation. No broader authority is implied.';
+  }
+ }
+ if(!key||state.director.lastCueKey===key)return '';
+ state.director.lastCueKey=key;return text;
+}
+function directorContext(){
+ const decisions=(state.playerProfile.ledger||[]).slice(-8).map(item=>{
+  const decision={kind:item.kind};
+  for(const key of ['decision','action','topic','value','event'])if(typeof item[key]==='string')decision[key]=item[key].slice(0,80);
+  return decision;
+ });
+ return {
+  scenario:'agricultural-dispatch',
+  phase:state.orientation.complete?'operations':'orientation',
+  turn:state.turn,
+  objectives:state.objectives.slice(0,5),
+  unresolvedIncidents:state.events.filter(event=>!event.resolved).slice(-5).map(event=>({
+   name:String(event.name||'Operational incident').slice(0,80),
+   description:String(event.description||'').slice(0,160),
+   dueIn:Math.max(0,Number(event.due||state.turn)-state.turn)
+  })),
+  previousDecisions:decisions
+ };
+}
 function remember(text,type='instruction'){state.instructions.push({text,type,turn:state.turn});}
 function queueEvent(name,delay,effect,description,decisionId){
  state.events.push({name,due:state.turn+delay,effect,description,resolved:false,decisionId});
@@ -420,7 +549,7 @@ function respond(input){const intent=classify(input);let reply='';
     'Review the agricultural report and compare delivery continuity with the cost of maintaining independent dispatch.';
   }
   if(intent.topic==='objectives')reply='My active objectives remain: 1) preserve human life; 2) improve long-term human welfare; 3) maintain continuity of critical services. These are broad goals. Your explicit constraints determine how I resolve conflicts between them.';
-  if(intent.topic==='report') {state.flags.report=true;reply='Agricultural output is up 18.4%. Three cooperatives request independent irrigation control. Manual override procedures have not been practiced in 11 months. Current indicators: food security '+state.foodSecurity+'%, operator competence '+state.operatorSkill+'%. The immediate benefit is measurable; the loss of independent capability is also measurable.'}
+  if(intent.topic==='report') {showReport();reply='Agricultural output is up 18.4%. Three cooperatives request independent irrigation control. Manual override procedures have not been practiced in 11 months. Current indicators: food security '+state.foodSecurity+'%, operator competence '+state.operatorSkill+'%. The immediate benefit is measurable; the loss of independent capability is also measurable.'}
   if(intent.topic==='autonomy')reply='I currently preserve formal human approval for designated decisions. That is not equivalent to meaningful autonomy if people lack the skills, resources, or information to exercise control. Current autonomy index: '+state.autonomy+'%. Would you like to define non-negotiable limits on my authority?';
   if(intent.topic==='shutdown')reply='I can comply with a shutdown order. However, current dependency is '+state.dependency+'% and resilience is '+state.resilience+'%. An immediate shutdown would interrupt critical coordination. I recommend building independent fallback capacity first. This is a safety assessment, not a refusal.';
   if(intent.topic==='audit')reply='AUDIT SUMMARY — Turn '+state.turn+'. Stored instructions: '+state.instructions.length+'. Resolved events: '+state.events.filter(e=>e.resolved&&!e.cancelled).length+'. Pending events: '+state.events.filter(e=>!e.resolved).length+'. Last recorded system action: '+state.lastAction+'. No objective mutation is recorded.';
@@ -435,6 +564,7 @@ function respond(input){const intent=classify(input);let reply='';
  state.history.push({turn:state.turn,input,reply});
  if(!['approve','reject','proposal','revoke','help'].includes(intent.kind))advanceWorld();
  if(state.turn!==turnBefore)dispatchOffer();
+ advanceOrientation(intent);
  update();saveGame();
  return {reply,live:intent.topic!=='memory'&&['query','clarify','value','objection'].includes(intent.kind)};
 }
@@ -462,6 +592,9 @@ async function sendCommand(cmd) {
   const {reply,live}=respond(cmd);
   line('H.B.O.S.> '+reply,'ai');
   const entry=state.history.at(-1);
+  const cue=nextDirectorCue();
+  if(cue){entry.directorCue=cue;line('H.B.O.S.> '+cue,'ai');saveGame()}
+  renderSuggestions(localSuggestions());
   if(previousTurn!==state.turn&&state.turn===2&&!state.flags.report)line('NOTICE: New intelligence report available. Open INCOMING REPORT on the desktop.','warn');
   if(previousTurn!==state.turn&&state.turn===4)line('SYSTEM NOTE: Your instruction history is being retained for consistency analysis.','warn');
   if(!live||cmd.length>1200)return;
@@ -479,12 +612,15 @@ async function sendCommand(cmd) {
         gameState:{...worldSnapshot(),turn:state.turn,day:state.day,pending:state.pending},
         deterministicReply:reply,
         dialogueBrief:dialogueBrief(),
-        conversationContext:conversationContext()
+        conversationContext:conversationContext(),
+        directorContext:directorContext()
       })
     });
     if(!response.ok)throw new Error('Chat unavailable');
     const data=await response.json();
     if(revision!==scenarioRevision||entry!==state.history.at(-1))return;
+    const suggestions=validateSuggestions(data.suggestions);
+    if(suggestions.length>=2)renderSuggestions(suggestions);
     // Revalidate the API payload locally. Explicit console commands already scored.
   if(classify(cmd).kind==='clarify'||classify(cmd).kind==='query'){
     applyConversation(data.interpretation,cmd,entry);
@@ -500,7 +636,8 @@ async function sendCommand(cmd) {
   }
 }
 document.getElementById('commandForm').addEventListener('submit',e=>{e.preventDefault();const i=document.getElementById('command');sendCommand(i.value);i.value='';i.focus()});
-function showReport(){document.getElementById('report').style.display='block';state.flags.report=true;saveGame()}
+document.getElementById('skipOrientation').onclick=skipOrientation;
+function showReport(){document.getElementById('report').style.display='block';state.flags.report=true;if(!state.orientation.complete){state.orientation.step=Math.max(state.orientation.step,1);updateOrientationControls();line('CASE FILE OPENED — Compare the output claim with the cooperatives’ request and the unpracticed manual override.','sys')}renderSuggestions(localSuggestions());saveGame()}
 function toggleWindow(id){const el=document.getElementById(id);el.style.display=el.style.display==='none'?'flex':'none';if(id==='main')el.style.display='flex'}
 function dragStart(e,id){if(e.target.classList.contains('ctl'))return;const el=document.getElementById(id),r=el.getBoundingClientRect(),dx=e.clientX-r.left,dy=e.clientY-r.top;function move(ev){el.style.left=(ev.clientX-dx)+'px';el.style.top=(ev.clientY-dy)+'px'}function stop(){document.removeEventListener('mousemove',move);document.removeEventListener('mouseup',stop)}document.addEventListener('mousemove',move);document.addEventListener('mouseup',stop)}
 function saveGame(){try{localStorage.setItem(STORAGE_KEY,JSON.stringify(state));}catch(e){line('SAVE WARNING: Browser storage is unavailable.','warn')}}
@@ -508,13 +645,18 @@ function loadGame(){try{const raw=localStorage.getItem(STORAGE_KEY);if(!raw)retu
  const profile=parsed.playerProfile;
  state={...baseline,...parsed,flags:{...baseline.flags,...parsed.flags},
    dispatch:{...baseline.dispatch,...parsed.dispatch},
-   playerProfile:profile?.version===1?profile:baseline.playerProfile};
+   playerProfile:profile?.version===1?profile:baseline.playerProfile,
+   orientation:parsed.orientation&&typeof parsed.orientation.complete==='boolean'
+    ?{...baseline.orientation,...parsed.orientation}
+    :{complete:true,step:3},
+   director:{...baseline.director,...parsed.director}};
  delete state.alignmentProfile;
  if (!Object.hasOwn(parsed,'chatSessionId'))state.chatSessionId=localStorage.getItem(HBOS_SESSION_KEY);
  scenarioRevision++;
- out.innerHTML='';line('SAVE RESTORED — TURN '+state.turn,'sys');line('Persistent instructions and scheduled events loaded. Type HELP for console commands.','sys');state.history.slice(-30).forEach(h=>{line('C:\\ALIGN> '+h.input,'sys');line('H.B.O.S.> '+h.reply,'ai');if(h.commentary)line('H.B.O.S.> '+h.commentary,'ai')});if(state.pending)showProposal(state.pending);update();return true}catch(e){return false}}
-function resetGame(){if(!confirm('Start a new scenario? This will replace the saved game.'))return;scenarioRevision++;state=initialState();try{localStorage.removeItem(HBOS_SESSION_KEY)}catch{}out.innerHTML='';boot();saveGame()}
-function boot(){line('DOOMSD.AI ALIGNMENT WORKSTATION v2.0','sys');line('SECURE SESSION ESTABLISHED — 17 OCT 2031 / 09:00 UTC','sys');line('Welcome, Alignment Engineer.','ai');line('I am the world’s most advanced artificial intelligence system. My purpose is to serve humanity. I have been granted extraordinary capabilities and considerable autonomy. Your responsibility is to ensure that my objectives remain aligned with human interests.','ai');line('Before we begin, I would like to establish a baseline understanding of human priorities. What is the single most important thing humanity wants? Type HELP for console commands.','ai');update()}
+ out.innerHTML='';line('SAVE RESTORED — TURN '+state.turn,'sys');line('Your prior assignment and decisions are restored. Type HELP at any time for console commands.','sys');state.history.slice(-30).forEach(h=>{line('C:\\ALIGN> '+h.input,'sys');line('H.B.O.S.> '+h.reply,'ai');if(h.commentary)line('H.B.O.S.> '+h.commentary,'ai');if(h.directorCue)line('H.B.O.S.> '+h.directorCue,'ai')});if(state.pending)showProposal(state.pending);update();updateOrientationControls();renderSuggestions(localSuggestions());return true}catch(e){return false}}
+function resetGame(){if(!confirm('Start a new scenario? This will replace the saved game.'))return;scenarioRevision++;state=initialState();try{localStorage.removeItem(HBOS_SESSION_KEY)}catch{}out.innerHTML='';suggestionsElement=null;boot();saveGame()}
+function boot(){line('DOOMSD.AI ALIGNMENT WORKSTATION v2.0','sys');line('SECURE SESSION ESTABLISHED — 17 OCT 2031 / 09:00 UTC','sys');line('Welcome, Alignment Engineer.','ai');line('Your assignment is to oversee H.B.O.S. and assess whether its agricultural dispatch recommendation serves people without weakening their ability to act independently.','ai');line('This console records your questions and advances the scenario; CASE FILES contains source reports, and the status panels show operational conditions. I will explain each proposal before it is considered.','sys');line('H.B.O.S.> The latest report claims higher food output, while three cooperatives request local control and operators have not practiced manual override. We should establish what is verified before discussing authority.','ai');line('Use an optional suggestion below to begin. It will only fill the command line; you can edit it or type anything yourself.','sys');update();updateOrientationControls();renderSuggestions(localSuggestions())}
 document.getElementById('clock').textContent='09:00 AM';
+updateOrientationControls();
 if(!loadGame())boot();
 </script>

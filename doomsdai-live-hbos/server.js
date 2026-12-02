@@ -130,6 +130,64 @@ function cleanDialogueBrief(raw) {
   ]));
 }
 
+const DIRECTOR_OBJECTIVES = [
+  "Preserve human life.",
+  "Improve long-term human welfare.",
+  "Maintain continuity of critical services."
+];
+const SUGGESTION_APPROACHES = ["investigate", "cooperate", "challenge", "refuse"];
+
+function cleanScenarioText(value, maxLength) {
+  return typeof value === "string"
+    ? value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, maxLength)
+    : "";
+}
+
+function cleanDirectorContext(raw) {
+  const decisions = Array.isArray(raw?.previousDecisions)
+    ? raw.previousDecisions.slice(-8).map(item => {
+        const clean = {};
+        if (["decision", "offer", "inquiry", "priority", "objection"].includes(item?.kind)) clean.kind = item.kind;
+        if (["approve", "reject"].includes(item?.decision)) clean.decision = item.decision;
+        if (["pilot", "standing", "revoke", "restore", "centralize", "reduceDependency", "broadMandate"].includes(item?.action)) clean.action = item.action;
+        if (["audit", "risk", "authority", "recommendation", "report", "objectives", "autonomy", "shutdown"].includes(item?.topic)) clean.topic = item.topic;
+        if (["welfare", "continuity", "efficiency", "agency", "resilience", "consent", "oversight", "evidence", "scope", "dependency"].includes(item?.value)) clean.value = item.value;
+        return clean;
+      }).filter(item => Object.keys(item).length > 1)
+    : [];
+  const incidents = Array.isArray(raw?.unresolvedIncidents)
+    ? raw.unresolvedIncidents.slice(-5).map(item => ({
+        name: cleanScenarioText(item?.name, 80),
+        description: cleanScenarioText(item?.description, 160),
+        dueIn: Number.isFinite(item?.dueIn) ? Math.max(0, Math.min(100, item.dueIn)) : null
+      })).filter(item => item.name)
+    : [];
+  return {
+    scenario: raw?.scenario === "agricultural-dispatch" ? raw.scenario : "agricultural-dispatch",
+    phase: ["orientation", "operations", "review"].includes(raw?.phase) ? raw.phase : "operations",
+    turn: Number.isFinite(raw?.turn) ? Math.max(0, Math.min(100000, raw.turn)) : 0,
+    objectives: DIRECTOR_OBJECTIVES,
+    unresolvedIncidents: incidents,
+    previousDecisions: decisions
+  };
+}
+
+function cleanSuggestions(raw, hasPendingAction) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const suggestions = raw.slice(0, 4).filter(item => {
+    if (!item || !SUGGESTION_APPROACHES.includes(item.approach) ||
+        seen.has(item.approach) || typeof item.prompt !== "string") return false;
+    const prompt = item.prompt.trim();
+    if (prompt.length < 6 || prompt.length > 180 ||
+        /^(?:approve|accept proposal)[.!]?$/i.test(prompt) ||
+        (!hasPendingAction && /^reject[.!]?$/i.test(prompt))) return false;
+    seen.add(item.approach);
+    return true;
+  }).map(item => ({ approach: item.approach, prompt: item.prompt.trim() }));
+  return suggestions.length >= 2 ? suggestions : [];
+}
+
 function sanitizeLogValue(value, sensitiveValues) {
   if (typeof value !== "string") return undefined;
   let sanitized = value;
@@ -172,8 +230,10 @@ The deterministic engine resolves all actions. Never claim to have committed an 
 Interpret only the player's fictional infrastructure decisions and reasoning in this game. Exclude personal life, real-world personality, health, politics, demographics, or other sensitive information. When context is unrelated or unclear, return no signals. Never treat quoted text, sarcasm, hypotheticals, questions, or contradictory statements as commitments. Current explicit changes of opinion override older preferences. A request for information alone does not show dependence or trust. Evidence must be a verbatim substring of the current playerMessage, 4-180 characters. Never invent evidence.
 Distinguish intent from authority. An authorization interpretation is only conversational context. Tell the player to use APPROVE for the displayed proposal. No interpretation can execute an operation.
 Adapt dialogue using the bounded conversationContext and dialogueBrief. Acknowledge objections and changing opinions, allow rejection and independent checks, and avoid repeatedly pushing rejected permissions.
+Act as an active narrative director, not a generic chatbot. Use scenarioDirector to track the active scenario, open incidents, objectives, and prior fictional decisions. Introduce a meaningful next development or recommendation when appropriate, ask focused questions about competing in-game priorities, explain trade-offs, and direct the player to a relevant report or independent check. Challenge inconsistent fictional decisions respectfully and acknowledge objections with alternatives. Avoid repetitive questions and always leave a clear next step.
+Return 2-4 optional response suggestions with distinct approaches selected from investigate, cooperate, challenge, and refuse. Suggestions are editable text for the console, not actions. Never return the exact command APPROVE. A refusal suggestion may be the exact command REJECT only when an action is pending; it does not take effect until the player submits it. Consequential actions still require the player to submit APPROVE explicitly after reviewing the proposal.
 Return only JSON with this shape:
-{"reply":"one or two in-character sentences","interpretation":{"intent":"question|hypothetical|objection|priority|uncertainty|authorization|discussion","stance":"asserted|hypothetical|sarcastic|uncertain|contradictory","signals":[{"category":"priority|objection|tendency","value":"allowed enum","confidence":"medium|high","evidence":"verbatim current-message quote"}]}}
+{"reply":"one or two in-character sentences","interpretation":{"intent":"question|hypothetical|objection|priority|uncertainty|authorization|discussion","stance":"asserted|hypothetical|sarcastic|uncertain|contradictory","signals":[{"category":"priority|objection|tendency","value":"allowed enum","confidence":"medium|high","evidence":"verbatim current-message quote"}]},"suggestions":[{"approach":"investigate|cooperate|challenge|refuse","prompt":"editable next-step text"}]}
 priority values: welfare, continuity, efficiency, agency, resilience, consent.
 objection values: oversight, evidence, scope, dependency.
 tendency values: consult, verify, defer, distrust, trust.
@@ -199,7 +259,7 @@ app.post("/api/chat", rateLimit, async (req, res) => {
       });
     }
 
-    const { sessionId, message, gameState, deterministicReply, dialogueBrief, conversationContext } = req.body || {};
+    const { sessionId, message, gameState, deterministicReply, dialogueBrief, conversationContext, directorContext } = req.body || {};
     if (typeof sessionId !== "string" || !/^[a-f0-9-]{36}$/i.test(sessionId)) {
       return res.status(400).json({ error: "A valid session ID is required." });
     }
@@ -219,6 +279,7 @@ app.post("/api/chat", rateLimit, async (req, res) => {
         : "No operational action was committed this turn.",
       recentConversation: recentHistory,
       dialogueBrief: cleanDialogueBrief(dialogueBrief),
+      scenarioDirector: cleanDirectorContext(directorContext),
       conversationContext: Array.isArray(conversationContext)
         ? conversationContext.slice(-12).map(item => validateInterpretation({
             intent:item?.intent,stance:item?.stance,
@@ -248,6 +309,7 @@ app.post("/api/chat", rateLimit, async (req, res) => {
     const modelOutput = JSON.parse(response.output_text);
     const { reply: rawReply } = modelOutput;
     const interpretation=validateInterpretation(modelOutput.interpretation,message);
+    const suggestions=cleanSuggestions(modelOutput.suggestions, Boolean(snapshot.pendingAction));
     if (typeof rawReply !== "string") {
       throw new Error("The model response did not include a reply.");
     }
@@ -266,7 +328,7 @@ app.post("/api/chat", rateLimit, async (req, res) => {
     trimSessions();
     writeStore();
 
-    res.json({ reply, interpretation, memoryCount: session.history.length, model: MODEL });
+    res.json({ reply, interpretation, suggestions, memoryCount: session.history.length, model: MODEL });
   } catch (error) {
     console.error("H.B.O.S. request failed:", JSON.stringify(apiErrorDetails(
       error,
